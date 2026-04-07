@@ -239,6 +239,108 @@ func ensureAccountPaths(cfg AppConfig, account NotionAccount) NotionAccount {
 	return account
 }
 
+func mergeConfiguredAccountOverrides(persisted []NotionAccount, configured []NotionAccount) []NotionAccount {
+	if len(configured) == 0 {
+		return persisted
+	}
+	merged := make([]NotionAccount, 0, maxInt(len(persisted), len(configured)))
+	seen := map[string]bool{}
+	for _, account := range persisted {
+		override, _, ok := findAccountInSlice(configured, account.Email)
+		if ok {
+			account = overlayExplicitAccountFields(account, override)
+		}
+		merged = append(merged, account)
+		seen[canonicalEmailKey(account.Email)] = true
+	}
+	for _, account := range configured {
+		key := canonicalEmailKey(account.Email)
+		if key == "" || seen[key] {
+			continue
+		}
+		merged = append(merged, account)
+	}
+	return merged
+}
+
+func overlayExplicitAccountFields(base NotionAccount, override NotionAccount) NotionAccount {
+	if text := strings.TrimSpace(override.ProbeJSON); text != "" {
+		base.ProbeJSON = text
+	}
+	if text := strings.TrimSpace(override.ProfileDir); text != "" {
+		base.ProfileDir = text
+	}
+	if text := strings.TrimSpace(override.StorageStatePath); text != "" {
+		base.StorageStatePath = text
+	}
+	if text := strings.TrimSpace(override.PendingStatePath); text != "" {
+		base.PendingStatePath = text
+	}
+	if text := strings.TrimSpace(override.UserID); text != "" {
+		base.UserID = text
+	}
+	if text := strings.TrimSpace(override.UserName); text != "" {
+		base.UserName = text
+	}
+	if text := strings.TrimSpace(override.SpaceID); text != "" {
+		base.SpaceID = text
+	}
+	if text := strings.TrimSpace(override.SpaceViewID); text != "" {
+		base.SpaceViewID = text
+	}
+	if text := strings.TrimSpace(override.SpaceName); text != "" {
+		base.SpaceName = text
+	}
+	if text := strings.TrimSpace(override.PlanType); text != "" {
+		base.PlanType = text
+	}
+	if text := strings.TrimSpace(override.ClientVersion); text != "" {
+		base.ClientVersion = text
+	}
+	if text := strings.TrimSpace(override.Status); text != "" {
+		base.Status = text
+	}
+	return base
+}
+
+func findAccountInSlice(accounts []NotionAccount, email string) (NotionAccount, int, bool) {
+	target := canonicalEmailKey(email)
+	if target == "" {
+		return NotionAccount{}, -1, false
+	}
+	for i, account := range accounts {
+		if canonicalEmailKey(account.Email) == target {
+			return account, i, true
+		}
+	}
+	return NotionAccount{}, -1, false
+}
+
+func applyAccountSessionOverrides(session SessionInfo, account NotionAccount, cfg AppConfig) SessionInfo {
+	if text := firstNonEmpty(strings.TrimSpace(account.UserName), strings.TrimSpace(cfg.UserName)); text != "" {
+		session.UserName = text
+	}
+	if text := firstNonEmpty(strings.TrimSpace(account.SpaceName), strings.TrimSpace(cfg.SpaceName)); text != "" {
+		session.SpaceName = text
+	}
+	if text := strings.TrimSpace(account.SpaceID); text != "" {
+		session.SpaceID = text
+	}
+	if text := strings.TrimSpace(account.SpaceViewID); text != "" {
+		session.SpaceViewID = text
+	}
+	if text := strings.TrimSpace(account.ClientVersion); text != "" {
+		session.ClientVersion = text
+	}
+	if text := strings.TrimSpace(account.UserID); text != "" {
+		session.UserID = text
+	}
+	if text := strings.TrimSpace(account.Email); text != "" {
+		session.UserEmail = text
+	}
+	return session
+}
+
 func (cfg *AppConfig) UpsertAccount(account NotionAccount) (NotionAccount, int) {
 	account = ensureAccountPaths(*cfg, account)
 	if existing, index, ok := cfg.FindAccount(account.Email); ok {

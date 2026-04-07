@@ -143,7 +143,14 @@ func (a *App) loadPrimarySession(ctx context.Context, cfg AppConfig, snapshot Se
 	if strings.TrimSpace(probePath) == "" {
 		return SessionInfo{}, fmt.Errorf("no active notion session configured; login or activate an account first")
 	}
-	return loadSessionInfo(probePath, userName, spaceName)
+	session, err := loadSessionInfo(probePath, userName, spaceName)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	if account, _, ok := cfg.ResolveActiveAccount(); ok {
+		session = applyAccountSessionOverrides(session, account, cfg)
+	}
+	return session, nil
 }
 
 func (a *App) runPromptActiveFallback(r *http.Request, request PromptRunRequest, onDelta func(string) error) (InferenceResult, error) {

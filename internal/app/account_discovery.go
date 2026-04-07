@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 )
 
 type discoveredAccountMetadata struct {
@@ -26,6 +27,102 @@ type discoveredSpaceCandidate struct {
 	Name      string
 	PlanType  string
 	AIEnabled bool
+}
+
+func normalizeSpaceNameKey(value string) string {
+	clean := strings.TrimSpace(strings.ToLower(value))
+	if clean == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(clean))
+	for _, r := range clean {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func spaceNamesEquivalent(a string, b string) bool {
+	left := normalizeSpaceNameKey(a)
+	right := normalizeSpaceNameKey(b)
+	return left != "" && left == right
+}
+
+func spaceNameMatchScore(candidate string, preferred string) int {
+	candidateKey := normalizeSpaceNameKey(candidate)
+	preferredKey := normalizeSpaceNameKey(preferred)
+	if candidateKey == "" || preferredKey == "" {
+		return 0
+	}
+	if candidateKey == preferredKey {
+		return 1000
+	}
+	if strings.Contains(candidateKey, preferredKey) || strings.Contains(preferredKey, candidateKey) {
+		return 400
+	}
+	return 0
+}
+
+func planTypeScore(planType string) int {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
+	case "":
+		return 0
+	case "free":
+		return 10
+	case "personal":
+		return 5
+	default:
+		return 120
+	}
+}
+
+func scoreSpaceCandidate(candidate discoveredSpaceCandidate, preferredSpaceName string) int {
+	score := spaceNameMatchScore(candidate.Name, preferredSpaceName)
+	if candidate.AIEnabled {
+		score += 200
+	}
+	score += planTypeScore(candidate.PlanType)
+	if strings.TrimSpace(candidate.Name) != "" {
+		score += 10
+	}
+	if strings.TrimSpace(candidate.ViewID) != "" {
+		score += 5
+	}
+	return score
+}
+
+func chooseBestSpaceFromPointers(pointers []any, spaces map[string]any, preferredSpaceName string) discoveredSpaceCandidate {
+	best := discoveredSpaceCandidate{}
+	bestScore := -1
+	for _, rawPointer := range pointers {
+		pointer := mapValue(rawPointer)
+		spaceID := strings.TrimSpace(stringValue(pointer["spaceId"]))
+		if spaceID == "" {
+			continue
+		}
+		value := unwrapRecordValue(spaces[spaceID])
+		if value == nil {
+			continue
+		}
+		settings := mapValue(value["settings"])
+		disabledAI := boolValue(settings["disable_ai_feature"])
+		enabledAI := boolValue(settings["enable_ai_feature"])
+		candidate := discoveredSpaceCandidate{
+			ID:        firstNonEmpty(strings.TrimSpace(stringValue(value["id"])), spaceID),
+			ViewID:    strings.TrimSpace(stringValue(pointer["id"])),
+			Name:      strings.TrimSpace(stringValue(value["name"])),
+			PlanType:  strings.TrimSpace(stringValue(value["plan_type"])),
+			AIEnabled: enabledAI || !disabledAI,
+		}
+		score := scoreSpaceCandidate(candidate, preferredSpaceName)
+		if score > bestScore {
+			best = candidate
+			bestScore = score
+		}
+	}
+	return best
 }
 
 func unwrapRecordValue(raw any) map[string]any {
@@ -55,7 +152,7 @@ func boolValue(v any) bool {
 	return false
 }
 
-func chooseBestSpace(recordMap map[string]any, userID string) discoveredSpaceCandidate {
+func chooseBestSpace(recordMap map[string]any, userID string, preferredSpaceName string) discoveredSpaceCandidate {
 	if recordMap == nil || strings.TrimSpace(userID) == "" {
 		return discoveredSpaceCandidate{}
 	}
@@ -68,48 +165,27 @@ func chooseBestSpace(recordMap map[string]any, userID string) discoveredSpaceCan
 	if root == nil {
 		return discoveredSpaceCandidate{}
 	}
-	pointers := sliceValue(root["space_view_pointers"])
-	best := discoveredSpaceCandidate{}
-	bestScore := -1
-	for _, rawPointer := range pointers {
-		pointer := mapValue(rawPointer)
-		spaceID := strings.TrimSpace(stringValue(pointer["spaceId"]))
-		if spaceID == "" {
-			continue
-		}
-		value := unwrapRecordValue(spaces[spaceID])
-		if value == nil {
-			continue
-		}
-		settings := mapValue(value["settings"])
-		disabledAI := boolValue(settings["disable_ai_feature"])
-		enabledAI := boolValue(settings["enable_ai_feature"])
-		candidate := discoveredSpaceCandidate{
-			ID:        firstNonEmpty(strings.TrimSpace(stringValue(value["id"])), spaceID),
-			ViewID:    strings.TrimSpace(stringValue(pointer["id"])),
-			Name:      strings.TrimSpace(stringValue(value["name"])),
-			PlanType:  strings.TrimSpace(stringValue(value["plan_type"])),
-			AIEnabled: enabledAI || !disabledAI,
-		}
-		score := 0
-		if candidate.AIEnabled {
-			score += 2
-		}
-		if plan := strings.ToLower(candidate.PlanType); plan != "" && plan != "free" {
-			score++
-		}
-		if candidate.Name != "" {
-			score++
-		}
-		if score > bestScore {
-			best = candidate
-			bestScore = score
-		}
-	}
-	return best
+	return chooseBestSpaceFromPointers(sliceValue(root["space_view_pointers"]), spaces, preferredSpaceName)
 }
 
-func parseLoadUserContentMetadata(payload map[string]any) discoveredAccountMetadata {
+func chooseBestSpaceFromUsersPayload(payload map[string]any, userID string, preferredSpaceName string) discoveredSpaceCandidate {
+	if payload == nil || strings.TrimSpace(userID) == "" {
+		return discoveredSpaceCandidate{}
+	}
+	users := mapValue(payload["users"])
+	userEntry := mapValue(users[userID])
+	if userEntry == nil {
+		return discoveredSpaceCandidate{}
+	}
+	root := unwrapRecordValue(mapValue(mapValue(userEntry["user_root"])[userID]))
+	spaces := mapValue(userEntry["space"])
+	if root == nil || spaces == nil {
+		return discoveredSpaceCandidate{}
+	}
+	return chooseBestSpaceFromPointers(sliceValue(root["space_view_pointers"]), spaces, preferredSpaceName)
+}
+
+func parseLoadUserContentMetadata(payload map[string]any, preferredSpaceName string) discoveredAccountMetadata {
 	recordMap := mapValue(payload["recordMap"])
 	if recordMap == nil {
 		return discoveredAccountMetadata{}
@@ -126,7 +202,7 @@ func parseLoadUserContentMetadata(payload map[string]any) discoveredAccountMetad
 		meta.UserName = strings.TrimSpace(stringValue(value["name"]))
 		break
 	}
-	space := chooseBestSpace(recordMap, meta.UserID)
+	space := chooseBestSpace(recordMap, meta.UserID, preferredSpaceName)
 	meta.SpaceID = space.ID
 	meta.SpaceViewID = space.ViewID
 	meta.SpaceName = space.Name
@@ -134,12 +210,12 @@ func parseLoadUserContentMetadata(payload map[string]any) discoveredAccountMetad
 	return meta
 }
 
-func fetchLoadUserContentMetadata(ctx context.Context, client *http.Client, upstream NotionUpstream, clientVersion string, activeUserID string) (discoveredAccountMetadata, error) {
+func fetchLoadUserContentMetadata(ctx context.Context, client *http.Client, upstream NotionUpstream, clientVersion string, activeUserID string, preferredSpaceName string) (discoveredAccountMetadata, error) {
 	payload, err := postNotionLoginJSON(ctx, client, upstream, upstream.API("loadUserContent"), clientVersion, upstream.HomeURL(), activeUserID, map[string]any{})
 	if err != nil {
 		return discoveredAccountMetadata{}, err
 	}
-	meta := parseLoadUserContentMetadata(payload)
+	meta := parseLoadUserContentMetadata(payload, preferredSpaceName)
 	if meta.UserID == "" && meta.Email == "" && meta.SpaceID == "" {
 		return discoveredAccountMetadata{}, fmt.Errorf("loadUserContent returned no account metadata")
 	}
@@ -189,7 +265,7 @@ func discoverImportedAccountMetadata(ctx context.Context, cfg AppConfig, cookies
 
 	var primaryErr error
 	if strings.TrimSpace(meta.ClientVersion) != "" {
-		discovered, err := fetchLoadUserContentMetadata(ctx, client, upstream, meta.ClientVersion, lookupUserID)
+		discovered, err := fetchLoadUserContentMetadata(ctx, client, upstream, meta.ClientVersion, lookupUserID, meta.SpaceName)
 		if err == nil {
 			meta.Email = firstNonEmpty(meta.Email, discovered.Email)
 			meta.UserID = firstNonEmpty(meta.UserID, discovered.UserID)
@@ -206,13 +282,14 @@ func discoverImportedAccountMetadata(ctx context.Context, cfg AppConfig, cookies
 
 	if strings.TrimSpace(meta.UserID) == "" || strings.TrimSpace(meta.SpaceID) == "" || strings.TrimSpace(meta.Email) == "" {
 		if strings.TrimSpace(meta.ClientVersion) != "" && strings.TrimSpace(lookupUserID) != "" {
-			bootstrap, err := getSpacesInitial(ctx, client, upstream, meta.ClientVersion, lookupUserID)
+			bootstrap, err := getSpacesInitial(ctx, client, upstream, meta.ClientVersion, lookupUserID, meta.SpaceName)
 			if err == nil {
 				meta.UserID = firstNonEmpty(meta.UserID, lookupUserID)
 				meta.Email = firstNonEmpty(meta.Email, bootstrap.Email)
 				meta.UserName = firstNonEmpty(meta.UserName, bootstrap.UserName)
 				meta.SpaceID = firstNonEmpty(meta.SpaceID, bootstrap.SpaceID)
 				meta.SpaceViewID = firstNonEmpty(meta.SpaceViewID, bootstrap.SpaceViewID)
+				meta.SpaceName = firstNonEmpty(meta.SpaceName, bootstrap.SpaceName)
 			} else if primaryErr == nil {
 				primaryErr = err
 			}

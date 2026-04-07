@@ -45,7 +45,7 @@ func loadSessionInfoForAccountRefresh(cfg AppConfig, account NotionAccount) (Ses
 	account = ensureAccountPaths(cfg, account)
 	session, err := loadSessionInfo(account.ProbeJSON, firstNonEmpty(account.UserName, cfg.UserName), firstNonEmpty(account.SpaceName, cfg.SpaceName))
 	if err == nil {
-		return session, nil
+		return applyAccountSessionOverrides(session, account, cfg), nil
 	}
 	storage, storageErr := readLoginStorageState(account.StorageStatePath)
 	if storageErr != nil {
@@ -65,7 +65,7 @@ func loadSessionInfoForAccountRefresh(cfg AppConfig, account NotionAccount) (Ses
 	if strings.TrimSpace(account.UserID) == "" || strings.TrimSpace(account.SpaceID) == "" {
 		return SessionInfo{}, err
 	}
-	return SessionInfo{
+	return applyAccountSessionOverrides(SessionInfo{
 		ProbePath:     account.ProbeJSON,
 		ClientVersion: firstNonEmpty(storage.ClientVersion, account.ClientVersion),
 		UserID:        strings.TrimSpace(account.UserID),
@@ -75,7 +75,7 @@ func loadSessionInfoForAccountRefresh(cfg AppConfig, account NotionAccount) (Ses
 		SpaceViewID:   strings.TrimSpace(account.SpaceViewID),
 		SpaceName:     spaceName,
 		Cookies:       storage.Cookies,
-	}, nil
+	}, account, cfg), nil
 }
 
 func buildRefreshedSession(ctx context.Context, cfg AppConfig, account NotionAccount, prior SessionInfo) (SessionInfo, error) {
@@ -101,7 +101,8 @@ func buildRefreshedSession(ctx context.Context, cfg AppConfig, account NotionAcc
 	if userID == "" {
 		return SessionInfo{}, fmt.Errorf("notion_user_id missing during session refresh")
 	}
-	spaces, err := getSpacesInitial(ctx, client, upstream, clientVersion, userID)
+	preferredSpaceName := firstNonEmpty(account.SpaceName, prior.SpaceName)
+	spaces, err := getSpacesInitial(ctx, client, upstream, clientVersion, userID, preferredSpaceName)
 	if err != nil {
 		return SessionInfo{}, err
 	}
@@ -116,7 +117,7 @@ func buildRefreshedSession(ctx context.Context, cfg AppConfig, account NotionAcc
 	if userName == "" {
 		userName = accountPathSlug(firstNonEmpty(spaces.Email, prior.UserEmail, account.Email))
 	}
-	spaceName := firstNonEmpty(prior.SpaceName, account.SpaceName)
+	spaceName := firstNonEmpty(spaces.SpaceName, preferredSpaceName)
 	if spaceName == "" {
 		spaceName = userName + "'s Space"
 	}

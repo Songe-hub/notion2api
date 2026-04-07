@@ -115,6 +115,7 @@ func formatTimeOrEmpty(value time.Time) string {
 
 func newServerState(cfg AppConfig) (*ServerState, error) {
 	cfg = normalizeConfig(cfg)
+	configuredAccounts := append([]NotionAccount(nil), cfg.Accounts...)
 	store, err := openSQLiteStore(cfg)
 	if err != nil {
 		return nil, err
@@ -134,7 +135,7 @@ func newServerState(cfg AppConfig) (*ServerState, error) {
 			return nil, loadErr
 		}
 		if ok {
-			cfg.Accounts = accounts
+			cfg.Accounts = mergeConfiguredAccountOverrides(accounts, configuredAccounts)
 			cfg.ActiveAccount = strings.TrimSpace(activeAccount)
 			if cfg.ActiveAccount != "" {
 				if account, _, found := cfg.FindAccount(cfg.ActiveAccount); found {
@@ -190,6 +191,9 @@ func (s *ServerState) ApplyConfig(cfg AppConfig) error {
 		if err != nil {
 			log.Printf("[startup] session bootstrap skipped for probe=%s active=%s: %v", probePath, activeEmail, err)
 		} else {
+			if account, _, ok := cfg.ResolveActiveAccount(); ok {
+				loadedSession = applyAccountSessionOverrides(loadedSession, account, cfg)
+			}
 			session = loadedSession
 			client = newNotionAIClient(loadedSession, cfg)
 			if activeEmail != "" {

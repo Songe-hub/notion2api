@@ -64,6 +64,7 @@ type loginSpaceBootstrap struct {
 	UserName    string
 	SpaceID     string
 	SpaceViewID string
+	SpaceName   string
 }
 
 type notionLoginAPIError struct {
@@ -524,7 +525,7 @@ func firstSpacePointer(pointers []any) (string, string) {
 	return "", ""
 }
 
-func parseSpacesInitial(payload map[string]any, userID string) loginSpaceBootstrap {
+func parseSpacesInitial(payload map[string]any, userID string, preferredSpaceName string) loginSpaceBootstrap {
 	users := mapValue(payload["users"])
 	userEntry := mapValue(users[userID])
 
@@ -534,21 +535,29 @@ func parseSpacesInitial(payload map[string]any, userID string) loginSpaceBootstr
 	userRootEntry := mapValue(mapValue(mapValue(userEntry["user_root"])[userID])["value"])
 	userRootValue := mapValue(userRootEntry["value"])
 	spaceID, spaceViewID := firstSpacePointer(sliceValue(userRootValue["space_view_pointers"]))
+	best := chooseBestSpaceFromUsersPayload(payload, userID, preferredSpaceName)
+	if strings.TrimSpace(best.ID) != "" {
+		spaceID = best.ID
+	}
+	if strings.TrimSpace(best.ViewID) != "" {
+		spaceViewID = best.ViewID
+	}
 
 	return loginSpaceBootstrap{
 		Email:       strings.TrimSpace(stringValue(notionUserValue["email"])),
 		UserName:    strings.TrimSpace(stringValue(notionUserValue["name"])),
 		SpaceID:     spaceID,
 		SpaceViewID: spaceViewID,
+		SpaceName:   strings.TrimSpace(best.Name),
 	}
 }
 
-func getSpacesInitial(ctx context.Context, client *http.Client, upstream NotionUpstream, clientVersion string, userID string) (loginSpaceBootstrap, error) {
+func getSpacesInitial(ctx context.Context, client *http.Client, upstream NotionUpstream, clientVersion string, userID string, preferredSpaceName string) (loginSpaceBootstrap, error) {
 	payload, err := postNotionLoginJSON(ctx, client, upstream, upstream.API("getSpacesInitial"), clientVersion, upstream.HomeURL(), userID, map[string]any{})
 	if err != nil {
 		return loginSpaceBootstrap{}, err
 	}
-	result := parseSpacesInitial(payload, userID)
+	result := parseSpacesInitial(payload, userID, preferredSpaceName)
 	if result.SpaceID == "" {
 		return loginSpaceBootstrap{}, fmt.Errorf("getSpacesInitial returned empty space_id")
 	}
@@ -722,7 +731,7 @@ func VerifyEmailLogin(ctx context.Context, cfg AppConfig, req LoginVerifyRequest
 		return failLoginState(req.PendingPath, pending, fmt.Errorf("notion_user_id missing after OTP verify"))
 	}
 
-	spaces, err := getSpacesInitial(ctx, client, upstream, clientVersion, userID)
+	spaces, err := getSpacesInitial(ctx, client, upstream, clientVersion, userID, pending.SpaceName)
 	if err != nil {
 		return failLoginState(req.PendingPath, pending, wrapLoginStageError(cfg, upstream, "load spaces after login", err))
 	}
@@ -749,7 +758,7 @@ func VerifyEmailLogin(ctx context.Context, cfg AppConfig, req LoginVerifyRequest
 		"user_name":      spaces.UserName,
 		"space_id":       spaces.SpaceID,
 		"space_view_id":  spaces.SpaceViewID,
-		"space_name":     firstNonEmpty(pending.SpaceName, spaces.UserName+"'s Space"),
+		"space_name":     firstNonEmpty(spaces.SpaceName, pending.SpaceName, spaces.UserName+"'s Space"),
 		"client_version": clientVersion,
 		"cookies":        cookies,
 	}
@@ -765,6 +774,7 @@ func VerifyEmailLogin(ctx context.Context, cfg AppConfig, req LoginVerifyRequest
 	pending.UserName = spaces.UserName
 	pending.SpaceID = spaces.SpaceID
 	pending.SpaceViewID = spaces.SpaceViewID
+	pending.SpaceName = firstNonEmpty(spaces.SpaceName, pending.SpaceName)
 	pending.ClientVersion = clientVersion
 	pending.CurrentURL = upstream.HomeURL()
 	pending.FinalURL = upstream.HomeURL()

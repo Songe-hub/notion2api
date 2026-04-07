@@ -183,6 +183,7 @@ type PromptRunRequest struct {
 	PinnedAccountEmail                string
 	AllowPinnedAccountFallback        bool
 	StreamReasoningWarmup             bool
+	SuppressReasoningOutput           bool
 	SuppressUpstreamThreadPersistence bool
 	SessionFingerprint                string
 	RawMessageCount                   int
@@ -391,27 +392,53 @@ func (c *NotionAIClient) persistSessionProbe() error {
 	})
 }
 
+func (c *NotionAIClient) preferredSessionSpaceName() string {
+	if configured := strings.TrimSpace(c.Config.SpaceName); configured != "" {
+		return configured
+	}
+	return strings.TrimSpace(c.Session.SpaceName)
+}
+
+func shouldReplaceSessionSpace(currentName string, currentID string, preferredSpaceName string, discoveredName string, discoveredID string) bool {
+	if strings.TrimSpace(discoveredID) == "" {
+		return false
+	}
+	if strings.TrimSpace(currentID) == "" || strings.TrimSpace(currentName) == "" {
+		return true
+	}
+	if strings.TrimSpace(preferredSpaceName) == "" {
+		return false
+	}
+	return spaceNamesEquivalent(discoveredName, preferredSpaceName) &&
+		(!spaceNamesEquivalent(currentName, preferredSpaceName) || strings.TrimSpace(currentID) != strings.TrimSpace(discoveredID))
+}
+
 func (c *NotionAIClient) probeMetadataNeedsBackfill() bool {
+	preferredSpaceName := c.preferredSessionSpaceName()
 	if strings.TrimSpace(c.Session.ProbePath) == "" {
 		return strings.TrimSpace(c.Session.SpaceViewID) == "" ||
 			strings.TrimSpace(c.Session.UserName) == "" ||
-			strings.TrimSpace(c.Session.SpaceName) == ""
+			strings.TrimSpace(c.Session.SpaceName) == "" ||
+			(strings.TrimSpace(preferredSpaceName) != "" && !spaceNamesEquivalent(c.Session.SpaceName, preferredSpaceName))
 	}
 	rawBytes, err := os.ReadFile(strings.TrimSpace(c.Session.ProbePath))
 	if err != nil {
 		return strings.TrimSpace(c.Session.SpaceViewID) == "" ||
 			strings.TrimSpace(c.Session.UserName) == "" ||
-			strings.TrimSpace(c.Session.SpaceName) == ""
+			strings.TrimSpace(c.Session.SpaceName) == "" ||
+			(strings.TrimSpace(preferredSpaceName) != "" && !spaceNamesEquivalent(c.Session.SpaceName, preferredSpaceName))
 	}
 	var payload probePayload
 	if err := json.Unmarshal(rawBytes, &payload); err != nil {
 		return strings.TrimSpace(c.Session.SpaceViewID) == "" ||
 			strings.TrimSpace(c.Session.UserName) == "" ||
-			strings.TrimSpace(c.Session.SpaceName) == ""
+			strings.TrimSpace(c.Session.SpaceName) == "" ||
+			(strings.TrimSpace(preferredSpaceName) != "" && !spaceNamesEquivalent(c.Session.SpaceName, preferredSpaceName))
 	}
 	return strings.TrimSpace(payload.UserName) == "" ||
 		strings.TrimSpace(payload.SpaceName) == "" ||
-		strings.TrimSpace(payload.SpaceViewID) == ""
+		strings.TrimSpace(payload.SpaceViewID) == "" ||
+		(strings.TrimSpace(preferredSpaceName) != "" && !spaceNamesEquivalent(payload.SpaceName, preferredSpaceName))
 }
 
 func (c *NotionAIClient) ensureSessionLiveMetadata(ctx context.Context) {
@@ -421,6 +448,7 @@ func (c *NotionAIClient) ensureSessionLiveMetadata(ctx context.Context) {
 	if len(c.Session.Cookies) == 0 || strings.TrimSpace(c.Session.UserID) == "" || strings.TrimSpace(c.Session.ClientVersion) == "" {
 		return
 	}
+	preferredSpaceName := c.preferredSessionSpaceName()
 	body, err := c.postJSONWithReferer(
 		ctx,
 		c.Config.NotionUpstream().API("loadUserContent"),
@@ -431,12 +459,18 @@ func (c *NotionAIClient) ensureSessionLiveMetadata(ctx context.Context) {
 	if err == nil {
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
-			meta := parseLoadUserContentMetadata(payload)
+			meta := parseLoadUserContentMetadata(payload, preferredSpaceName)
 			c.Session.UserEmail = firstNonEmpty(strings.TrimSpace(c.Session.UserEmail), strings.TrimSpace(meta.Email))
 			c.Session.UserName = firstNonEmpty(strings.TrimSpace(meta.UserName), strings.TrimSpace(c.Session.UserName))
-			c.Session.SpaceID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceID), strings.TrimSpace(meta.SpaceID))
-			c.Session.SpaceViewID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceViewID), strings.TrimSpace(meta.SpaceViewID))
-			c.Session.SpaceName = firstNonEmpty(strings.TrimSpace(meta.SpaceName), strings.TrimSpace(c.Session.SpaceName))
+			if shouldReplaceSessionSpace(c.Session.SpaceName, c.Session.SpaceID, preferredSpaceName, meta.SpaceName, meta.SpaceID) {
+				c.Session.SpaceID = strings.TrimSpace(meta.SpaceID)
+				c.Session.SpaceViewID = firstNonEmpty(strings.TrimSpace(meta.SpaceViewID), strings.TrimSpace(c.Session.SpaceViewID))
+				c.Session.SpaceName = firstNonEmpty(strings.TrimSpace(preferredSpaceName), strings.TrimSpace(meta.SpaceName), strings.TrimSpace(c.Session.SpaceName))
+			} else {
+				c.Session.SpaceID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceID), strings.TrimSpace(meta.SpaceID))
+				c.Session.SpaceViewID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceViewID), strings.TrimSpace(meta.SpaceViewID))
+				c.Session.SpaceName = firstNonEmpty(strings.TrimSpace(c.Session.SpaceName), strings.TrimSpace(meta.SpaceName), strings.TrimSpace(preferredSpaceName))
+			}
 		}
 	}
 	if strings.TrimSpace(c.Session.SpaceViewID) != "" && strings.TrimSpace(c.Session.SpaceName) != "" && strings.TrimSpace(c.Session.UserName) != "" {
@@ -457,14 +491,21 @@ func (c *NotionAIClient) ensureSessionLiveMetadata(ctx context.Context) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return
 	}
-	bootstrap := parseSpacesInitial(payload, c.Session.UserID)
+	bootstrap := parseSpacesInitial(payload, c.Session.UserID, preferredSpaceName)
 	if strings.TrimSpace(bootstrap.SpaceViewID) == "" {
 		return
 	}
 	c.Session.UserEmail = firstNonEmpty(strings.TrimSpace(c.Session.UserEmail), strings.TrimSpace(bootstrap.Email))
 	c.Session.UserName = firstNonEmpty(strings.TrimSpace(bootstrap.UserName), strings.TrimSpace(c.Session.UserName))
-	c.Session.SpaceID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceID), strings.TrimSpace(bootstrap.SpaceID))
-	c.Session.SpaceViewID = strings.TrimSpace(bootstrap.SpaceViewID)
+	if shouldReplaceSessionSpace(c.Session.SpaceName, c.Session.SpaceID, preferredSpaceName, bootstrap.SpaceName, bootstrap.SpaceID) {
+		c.Session.SpaceID = strings.TrimSpace(bootstrap.SpaceID)
+		c.Session.SpaceViewID = strings.TrimSpace(bootstrap.SpaceViewID)
+		c.Session.SpaceName = firstNonEmpty(strings.TrimSpace(preferredSpaceName), strings.TrimSpace(bootstrap.SpaceName), strings.TrimSpace(c.Session.SpaceName))
+	} else {
+		c.Session.SpaceID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceID), strings.TrimSpace(bootstrap.SpaceID))
+		c.Session.SpaceViewID = firstNonEmpty(strings.TrimSpace(c.Session.SpaceViewID), strings.TrimSpace(bootstrap.SpaceViewID))
+		c.Session.SpaceName = firstNonEmpty(strings.TrimSpace(c.Session.SpaceName), strings.TrimSpace(bootstrap.SpaceName), strings.TrimSpace(preferredSpaceName))
+	}
 	_ = c.persistSessionProbe()
 }
 
@@ -608,6 +649,9 @@ func (c *NotionAIClient) requestReferer(url string, payload map[string]any) stri
 	endpoint := strings.TrimSpace(url)
 	switch {
 	case strings.Contains(endpoint, "runInferenceTranscript"):
+		if strings.TrimSpace(stringValue(payload["threadType"])) == "chat" {
+			return c.chatReferer(c.requestThreadID(payload))
+		}
 		if booleanValue(payload["createThread"]) {
 			return c.Config.NotionUpstream().AIURL()
 		}
@@ -858,6 +902,36 @@ func (c *NotionAIClient) postJSONResponseWithReferer(ctx context.Context, url st
 			Message:    strings.TrimSpace(string(respBody)),
 		}
 	}
+	if c.Config.DebugUpstream && (strings.Contains(url, "runInferenceTranscript") || strings.Contains(url, "syncRecordValuesSpaceInitial") || strings.Contains(url, "loadUserContent") || strings.Contains(url, "getSpacesInitial")) {
+		respBody, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			resp.Body.Close()
+			return nil, readErr
+		}
+		bodyPath := "tmp_last_runInferenceTranscript_response.bin"
+		metaPath := "tmp_last_runInferenceTranscript_response_meta.json"
+		if strings.Contains(url, "syncRecordValuesSpaceInitial") {
+			bodyPath = "tmp_last_syncRecordValuesSpaceInitial_response.bin"
+			metaPath = "tmp_last_syncRecordValuesSpaceInitial_response_meta.json"
+		} else if strings.Contains(url, "loadUserContent") {
+			bodyPath = "tmp_last_loadUserContent_response.bin"
+			metaPath = "tmp_last_loadUserContent_response_meta.json"
+		} else if strings.Contains(url, "getSpacesInitial") {
+			bodyPath = "tmp_last_getSpacesInitial_response.bin"
+			metaPath = "tmp_last_getSpacesInitial_response_meta.json"
+		}
+		_ = os.WriteFile(bodyPath, respBody, 0o600)
+		respMeta, _ := json.MarshalIndent(map[string]any{
+			"url":         url,
+			"status_code": resp.StatusCode,
+			"headers": map[string]any{
+				"content-type":   strings.TrimSpace(resp.Header.Get("content-type")),
+				"content-length": strings.TrimSpace(resp.Header.Get("content-length")),
+			},
+		}, "", "  ")
+		_ = os.WriteFile(metaPath, respMeta, 0o600)
+		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+	}
 	return resp, nil
 }
 
@@ -874,6 +948,15 @@ func (c *NotionAIClient) captureDebugUpstreamRequest(url string, headers map[str
 	case strings.Contains(url, "saveTransactionsFanout"):
 		bodyPath = "tmp_last_saveTransactionsFanout_body.json"
 		metaPath = "tmp_last_saveTransactionsFanout_meta.json"
+	case strings.Contains(url, "syncRecordValuesSpaceInitial"):
+		bodyPath = "tmp_last_syncRecordValuesSpaceInitial_body.json"
+		metaPath = "tmp_last_syncRecordValuesSpaceInitial_meta.json"
+	case strings.Contains(url, "loadUserContent"):
+		bodyPath = "tmp_last_loadUserContent_body.json"
+		metaPath = "tmp_last_loadUserContent_meta.json"
+	case strings.Contains(url, "getSpacesInitial"):
+		bodyPath = "tmp_last_getSpacesInitial_body.json"
+		metaPath = "tmp_last_getSpacesInitial_meta.json"
 	default:
 		return
 	}
@@ -1423,6 +1506,36 @@ func finalAgentFromRecordMap(recordMap map[string]any, threadID string) ([]strin
 		return messageIDs, agentMessage{}, false
 	}
 	return messageIDs, lastAgent, true
+}
+
+func summarizeThreadMessageSteps(recordMap map[string]any, messageIDs []string) []string {
+	threadMessages := mapValue(recordMap["thread_message"])
+	if len(threadMessages) == 0 {
+		return nil
+	}
+	if len(messageIDs) == 0 {
+		for messageID := range threadMessages {
+			messageIDs = append(messageIDs, messageID)
+		}
+	}
+	out := make([]string, 0, len(messageIDs))
+	for _, messageID := range messageIDs {
+		item := mapValue(threadMessages[messageID])
+		valueWrapper := mapValue(item["value"])
+		value := mapValue(valueWrapper["value"])
+		step := mapValue(value["step"])
+		stepType := strings.TrimSpace(stringValue(step["type"]))
+		role := strings.TrimSpace(stringValue(value["role"]))
+		if stepType == "" {
+			stepType = "-"
+		}
+		if role != "" {
+			out = append(out, fmt.Sprintf("%s:%s(role=%s)", messageID, stepType, role))
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s:%s", messageID, stepType))
+	}
+	return out
 }
 
 func parsePatchStepIndex(path string) (int, string, bool) {
@@ -2058,6 +2171,21 @@ func (s *ndjsonTranscriptState) result() ndjsonParseResult {
 	return out
 }
 
+func isIgnorableTrailingNDJSONFragment(line []byte, parseErr error, readErr error) bool {
+	if !errors.Is(readErr, io.EOF) || parseErr == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(line))
+	if trimmed == "" || trimmed == "[" || trimmed == "," {
+		return true
+	}
+	parseText := strings.ToLower(strings.TrimSpace(parseErr.Error()))
+	if strings.Contains(parseText, "unexpected end of json input") && strings.HasPrefix(trimmed, "[") {
+		return true
+	}
+	return false
+}
+
 func consumeNDJSONStream(reader io.Reader, threadID string, sink InferenceStreamSink) (ndjsonParseResult, error) {
 	state := &ndjsonTranscriptState{ActiveAgentIndex: -1}
 	buffered := bufio.NewReader(reader)
@@ -2065,6 +2193,9 @@ func consumeNDJSONStream(reader io.Reader, threadID string, sink InferenceStream
 		line, err := buffered.ReadBytes('\n')
 		if len(line) > 0 {
 			if handleErr := state.handleLine(line, threadID, sink); handleErr != nil {
+				if isIgnorableTrailingNDJSONFragment(line, handleErr, err) {
+					return state.result(), nil
+				}
 				return state.result(), handleErr
 			}
 			if state.hasTerminalAnswer() {
@@ -2148,6 +2279,9 @@ func consumeNDJSONStreamWithIdleClose(reader io.ReadCloser, threadID string, sin
 		case event := <-events:
 			if len(event.line) > 0 {
 				if handleErr := state.handleLine(event.line, threadID, sink); handleErr != nil {
+					if isIgnorableTrailingNDJSONFragment(event.line, handleErr, event.err) {
+						return state.result(), nil
+					}
 					return state.result(), handleErr
 				}
 				if state.hasTerminalAnswer() {
@@ -2185,7 +2319,7 @@ func (c *NotionAIClient) loadFinalAnswerOnce(ctx context.Context, threadID strin
 	if _, agent, ok := finalAgentFromRecordMap(recordMap, threadID); ok {
 		return messageIDs, agent, nil
 	}
-	return messageIDs, agentMessage{}, fmt.Errorf("thread %s did not produce any agent-inference message", threadID)
+	return messageIDs, agentMessage{}, fmt.Errorf("thread %s did not produce any agent-inference message; message_steps=%v", threadID, summarizeThreadMessageSteps(recordMap, messageIDs))
 }
 
 func (c *NotionAIClient) syncThread(ctx context.Context, threadID string) (map[string]any, error) {
@@ -2494,6 +2628,7 @@ func (c *NotionAIClient) pollFinalAnswer(ctx context.Context, threadID string) (
 	var lastAgent agentMessage
 	var haveAgent bool
 	lastMessageIDs := []string{}
+	var lastRecordMap map[string]any
 	for i := 0; i < c.PollMaxRounds; i++ {
 		select {
 		case <-ctx.Done():
@@ -2514,6 +2649,7 @@ func (c *NotionAIClient) pollFinalAnswer(ctx context.Context, threadID string) (
 			return nil, agentMessage{}, err
 		}
 		recordMap := mapValue(messageData["recordMap"])
+		lastRecordMap = recordMap
 		agentMap := extractAgentMessages(recordMap)
 		for _, messageID := range messageIDs {
 			msg, ok := agentMap[messageID]
@@ -2530,7 +2666,7 @@ func (c *NotionAIClient) pollFinalAnswer(ctx context.Context, threadID string) (
 	if haveAgent {
 		return nil, agentMessage{}, fmt.Errorf("agent message incomplete after polling: %+v", lastAgent)
 	}
-	return nil, agentMessage{}, fmt.Errorf("thread %s did not produce any agent-inference message; last_message_ids=%v", threadID, lastMessageIDs)
+	return nil, agentMessage{}, fmt.Errorf("thread %s did not produce any agent-inference message; last_message_ids=%v; message_steps=%v", threadID, lastMessageIDs, summarizeThreadMessageSteps(lastRecordMap, lastMessageIDs))
 }
 
 func (c *NotionAIClient) loadAttachmentData(ctx context.Context, input InputAttachment) ([]byte, string, string, error) {
@@ -3138,6 +3274,9 @@ func (c *NotionAIClient) buildInferencePayload(req PromptRunRequest, threadID st
 	hiddenPrompt := strings.TrimSpace(req.HiddenPrompt)
 	surface := firstNonEmpty(strings.TrimSpace(c.Config.Features.AISurface), "ai_module")
 	threadType := firstNonEmpty(strings.TrimSpace(c.Config.Features.ThreadType), "workflow")
+	if threadType == "chat" && surface == "ai_module" {
+		surface = "chat"
+	}
 	if len(attachments) > 0 {
 		surface = "workflows"
 	}
@@ -3299,7 +3438,7 @@ func (c *NotionAIClient) buildInferencePayload(req PromptRunRequest, threadID st
 		"annotationInferences":            map[string]any{},
 		"cachedInferences":                map[string]any{},
 		"emitAgentSearchExtractedResults": true,
-		"emitInferences":                  false,
+		"emitInferences":                  true,
 	}
 	if strings.TrimSpace(req.NotionModel) != "" {
 		payload["debugOverrides"] = map[string]any{
@@ -3307,7 +3446,7 @@ func (c *NotionAIClient) buildInferencePayload(req PromptRunRequest, threadID st
 			"cachedInferences":                map[string]any{},
 			"model":                           strings.TrimSpace(req.NotionModel),
 			"emitAgentSearchExtractedResults": true,
-			"emitInferences":                  false,
+			"emitInferences":                  true,
 		}
 	}
 	if strings.TrimSpace(req.UpstreamThreadID) == "" && !req.attachmentThreadReady {
@@ -3400,6 +3539,7 @@ func (c *NotionAIClient) pollFinalAnswerStream(ctx context.Context, threadID str
 	var lastAgent agentMessage
 	var haveAgent bool
 	lastMessageIDs := []string{}
+	var lastRecordMap map[string]any
 	emittedText := ""
 	for i := 0; i < c.PollMaxRounds; i++ {
 		if i > 0 {
@@ -3423,6 +3563,7 @@ func (c *NotionAIClient) pollFinalAnswerStream(ctx context.Context, threadID str
 			return nil, agentMessage{}, err
 		}
 		recordMap := mapValue(messageData["recordMap"])
+		lastRecordMap = recordMap
 		agentMap := extractAgentMessages(recordMap)
 		for _, messageID := range messageIDs {
 			msg, ok := agentMap[messageID]
@@ -3448,7 +3589,7 @@ func (c *NotionAIClient) pollFinalAnswerStream(ctx context.Context, threadID str
 	if haveAgent {
 		return nil, agentMessage{}, fmt.Errorf("agent message incomplete after polling: %+v", lastAgent)
 	}
-	return nil, agentMessage{}, fmt.Errorf("thread %s did not produce any agent-inference message; last_message_ids=%v", threadID, lastMessageIDs)
+	return nil, agentMessage{}, fmt.Errorf("thread %s did not produce any agent-inference message; last_message_ids=%v; message_steps=%v", threadID, lastMessageIDs, summarizeThreadMessageSteps(lastRecordMap, lastMessageIDs))
 }
 
 func (c *NotionAIClient) RunPrompt(ctx context.Context, req PromptRunRequest) (InferenceResult, error) {
